@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1" />
+<title>Hybrid Training Tracker</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  body { margin: 0; }
+  .no-scrollbar::-webkit-scrollbar { display: none; }
+  .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useCallback } = React;
+
+// ============================================================
+// DESIGN-CHOICE DATA (not from a certified program — labeled in UI)
+// ============================================================
+
+const VARIATION_GROUPS = {
+  squat: ["Squat", "Front Squat", "Box Squat", "Pause Squat"],
+  bench: ["Bench Press", "Close-Grip Bench Press", "Incline Bench Press", "Pause Bench Press"],
+  deadlift: ["Deadlift", "Romanian Deadlift", "Deficit Deadlift", "Sumo Deadlift"],
+  deadliftModerate: ["Deadlift (moderate)", "Romanian Deadlift", "Trap Bar Deadlift"],
+  benchVolume: ["Bench Press (volume)", "Close-Grip Bench Press", "Incline Bench Press"],
+  ohp: ["Overhead Press", "Seated Overhead Press", "Arnold Press", "Landmine Press"],
+  row: ["Row (dumbbell/cable)", "Barbell Row", "Cable Row", "Chest-Supported Row"],
+  barbellRow: ["Barbell Row", "Cable Row", "Chest-Supported Row", "Seal Row"],
+  pushup: ["Push-up / Bench Press", "Incline Push-up", "Decline Push-up", "Dumbbell Bench Press"],
+  lunge: ["Lunge", "Reverse Lunge", "Walking Lunge", "Bulgarian Split Squat"],
+  stepup: ["Step-up", "Box Step-up", "Lateral Step-up"],
+};
+
+const RATIO_MAP = {
+  "Squat": 1, "Front Squat": 0.85, "Box Squat": 0.9, "Pause Squat": 0.85,
+  "Bench Press": 1, "Close-Grip Bench Press": 0.9, "Incline Bench Press": 0.8, "Pause Bench Press": 0.9,
+  "Bench Press (volume)": 1,
+  "Deadlift": 1, "Deadlift (moderate)": 1, "Romanian Deadlift": 0.75, "Deficit Deadlift": 0.9,
+  "Sumo Deadlift": 0.95, "Trap Bar Deadlift": 1.05,
+};
+
+const MODERATE_PCT_OF_1RM = 0.6; // starting value only, editable per exercise in-app
+
+function bandFor1RM(pct, oneRM) {
+  if (!oneRM) return "";
+  return Math.round(oneRM * pct);
+}
+
+function parseTimeToSec(mmss) {
+  if (!mmss) return null;
+  const parts = mmss.split(":").map(Number);
+  if (parts.length !== 2 || parts.some(isNaN)) return null;
+  return parts[0] * 60 + parts[1];
+}
+
+function secToMMSS(sec) {
+  if (!sec && sec !== 0) return "";
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+let uid = 1;
+const nid = () => `s${uid++}`;
+
+function gymSession(title, exercises) {
+  return {
+    id: nid(), type: "gym", title,
+    exercises: exercises.map((e) => ({
+      id: nid(), name: e.name, sets: e.sets, reps: e.reps, weight: e.weight ?? "",
+      group: e.group || null, baseLift: e.baseLift || null, basePct: e.basePct || null,
+      actualWeight: "", actualReps: "", completed: false,
+    })),
+  };
+}
+
+function runSession(title, structure, targetTime) {
+  return { id: nid(), type: "run", title, structure, targetTime: targetTime || "", actualTime: "", completed: false };
+}
+
+function easyDurationForWeek(week) {
+  return Math.min(45, 18 + week * 2);
+}
+
+function buildRunDays(goal, week, paceSecPerKm, baseline24kSec) {
+  const paceStr = paceSecPerKm ? `${Math.floor(paceSecPerKm / 60)}:${(paceSecPerKm % 60).toString().padStart(2, "0")}/km` : "your easy pace";
+  const dur = easyDurationForWeek(week);
+  const easy = () => runSession("Easy Run (Zone 2)", `${dur} min easy, conversational @ ~${paceStr}`, "");
+
+  if (goal === "powerlifting") {
+    return [runSession("Zone 2 Cardio", `${dur} min easy, zone 2 (bike or jog) @ ~${paceStr} — recovery only, not a hard effort`, "")];
+  }
+  if (week < 5) return [easy(), easy(), easy()];
+  if (week < 9) {
+    return [easy(), easy(), runSession("Controlled Tempo", `${Math.round(dur * 0.6)} min: middle section ~20-30s/km faster than zone 2, rest easy`, "")];
+  }
+  if (goal === "24k") {
+    const factor = week <= 11 ? 0.97 - (week - 9) * 0.01 : 0.95;
+    const target = baseline24kSec ? secToMMSS(baseline24kSec * factor) : "";
+    return [easy(), easy(), runSession("2.4km Time Trial", "Run 2.4km at best sustainable effort, record time", target)];
+  }
+  return [easy(), easy(), runSession("Controlled Tempo", `${Math.round(dur * 0.6)} min: middle section brisker, rest easy`, "")];
+}
+
+function buildWeightLossPlan(profile) {
+  const paceSec = parseTimeToSec(profile.runPace);
+  const { squat, deadlift } = profile.oneRM;
+  const weeks = [];
+  for (let w = 1; w <= 12; w++) {
+    const phase = w < 5 ? "base" : w < 9 ? "build" : "peak";
+    weeks.push({
+      week: w, phase,
+      sessions: [
+        gymSession("Full Body Strength A", [
+          { name: "Squat", sets: 3, reps: "10-12", group: "squat", baseLift: "squat", basePct: MODERATE_PCT_OF_1RM, weight: bandFor1RM(MODERATE_PCT_OF_1RM, squat) },
+          { name: "Push-up / Bench Press", sets: 3, reps: "10-12", group: "pushup" },
+          { name: "Row (dumbbell/cable)", sets: 3, reps: "10-12", group: "row" },
+          { name: "Plank", sets: 3, reps: "30-45s" },
+        ]),
+        gymSession("Full Body Strength B", [
+          { name: "Deadlift (moderate)", sets: 3, reps: "10-12", group: "deadliftModerate", baseLift: "deadlift", basePct: MODERATE_PCT_OF_1RM, weight: bandFor1RM(MODERATE_PCT_OF_1RM, deadlift) },
+          { name: "Overhead Press", sets: 3, reps: "10-12", group: "ohp" },
+          { name: "Lunge", sets: 3, reps: "10/leg", group: "lunge" },
+          { name: "Farmer Carry", sets: 3, reps: "30m" },
+        ]),
+        ...buildRunDays("weightloss", w, paceSec, null),
+      ],
+    });
+  }
+  return weeks;
+}
+
+function buildPowerliftingPlan(profile) {
+  const { bench, squat, deadlift } = profile.oneRM;
+  const paceSec = parseTimeToSec(profile.runPace);
+  const weeks = [];
+  for (let w = 1; w <= 12; w++) {
+    let pct, reps, phase;
+    if (w <= 4) { pct = 0.65 + (w - 1) * 0.02; reps = "6-8"; phase = "hypertrophy"; }
+    else if (w <= 8) { pct = 0.75 + (w - 5) * 0.03; reps = "4-6"; phase = "strength"; }
+    else if (w <= 11) { pct = 0.85 + (w - 9) * 0.03; reps = "2-3"; phase = "peaking"; }
+    else { pct = 0.5; reps = "3 (test day)"; phase = "deload / test 1RM"; }
+
+    weeks.push({
+      week: w, phase,
+      sessions: [
+        gymSession("Squat Day", [
+          { name: "Squat", sets: 5, reps, group: "squat", baseLift: "squat", basePct: pct, weight: bandFor1RM(pct, squat) },
+          { name: "Bulgarian Split Squat", sets: 3, reps: "8-10" },
+          { name: "Leg Curl / Hamstring accessory", sets: 3, reps: "10-12" },
+        ]),
+        gymSession("Bench Day", [
+          { name: "Bench Press", sets: 5, reps, group: "bench", baseLift: "bench", basePct: pct, weight: bandFor1RM(pct, bench) },
+          { name: "Triceps accessory (pushdown/dip)", sets: 3, reps: "10-12" },
+          { name: "Face Pull", sets: 3, reps: "12-15" },
+        ]),
+        gymSession("Deadlift Day", [
+          { name: "Deadlift", sets: 4, reps, group: "deadlift", baseLift: "deadlift", basePct: pct, weight: bandFor1RM(pct, deadlift) },
+          { name: "Barbell Row", sets: 3, reps: "8-10", group: "barbellRow" },
+          { name: "Back Extension", sets: 3, reps: "10-12" },
+        ]),
+        gymSession("Bench + OHP Day", [
+          { name: "Bench Press (volume)", sets: 3, reps: "6-8", group: "benchVolume", baseLift: "bench", basePct: pct - 0.1, weight: bandFor1RM(pct - 0.1, bench) },
+          { name: "Overhead Press", sets: 4, reps: "6-8", group: "ohp" },
+          { name: "Lat Pulldown / Pull-up", sets: 3, reps: "8-10" },
+        ]),
+        ...buildRunDays("powerlifting", w, paceSec, null),
+      ],
+    });
+  }
+  return weeks;
+}
+
+function build24kPlan(profile) {
+  const paceSec = parseTimeToSec(profile.runPace);
+  const baseline24kSec = paceSec ? paceSec * 2.4 : null;
+  const { squat, deadlift } = profile.oneRM;
+  const weeks = [];
+  for (let w = 1; w <= 12; w++) {
+    const phase = w < 5 ? "base" : w < 9 ? "build" : "peak";
+    weeks.push({
+      week: w, phase,
+      sessions: [
+        gymSession("Strength Support A", [
+          { name: "Squat", sets: 3, reps: "8-10", group: "squat", baseLift: "squat", basePct: MODERATE_PCT_OF_1RM, weight: bandFor1RM(MODERATE_PCT_OF_1RM, squat) },
+          { name: "Step-up", sets: 3, reps: "10/leg", group: "stepup" },
+          { name: "Core Circuit", sets: 3, reps: "10 each" },
+        ]),
+        gymSession("Strength Support B", [
+          { name: "Deadlift (moderate)", sets: 3, reps: "8-10", group: "deadliftModerate", baseLift: "deadlift", basePct: MODERATE_PCT_OF_1RM, weight: bandFor1RM(MODERATE_PCT_OF_1RM, deadlift) },
+          { name: "Calf Raise", sets: 3, reps: "15" },
+          { name: "Core Circuit", sets: 3, reps: "10 each" },
+        ]),
+        ...buildRunDays("24k", w, paceSec, baseline24kSec),
+      ],
+    });
+  }
+  return weeks;
+}
+
+function generatePlan(goal, profile) {
+  if (goal === "weightloss") return buildWeightLossPlan(profile);
+  if (goal === "powerlifting") return buildPowerliftingPlan(profile);
+  if (goal === "24k") return build24kPlan(profile);
+  return [];
+}
+
+// ---------- Storage: localStorage (browser-only, single device) ----------
+
+function loadKey(key) {
+  try {
+    const v = localStorage.getItem(key);
+    return v ? JSON.parse(v) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveKey(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------- UI ----------
+
+const GOALS = [
+  { id: "weightloss", label: "Weight Loss", desc: "Full-body strength maintenance + zone 2 cardio, 2 gym + 3 run" },
+  { id: "powerlifting", label: "Powerlifting Prep", desc: "4-day Squat/Bench/Deadlift split + 1 zone 2 cardio day" },
+  { id: "24k", label: "2.4km Timing", desc: "Zone 2 base building -> controlled quality, 2 gym + 3 run" },
+];
+
+function App() {
+  const [loading, setLoading] = useState(true);
+  const [profile, setProfile] = useState(null);
+  const [plan, setPlan] = useState(null);
+  const [saveState, setSaveState] = useState("idle");
+  const [activeWeek, setActiveWeek] = useState(1);
+  const [form, setForm] = useState({ height: "", bodyweight: "", goal: "weightloss", bench: "", squat: "", deadlift: "", runPace: "" });
+
+  useEffect(() => {
+    const p = loadKey("profile");
+    const pl = loadKey("plan");
+    if (p) setProfile(p);
+    if (pl) setPlan(pl);
+    setLoading(false);
+  }, []);
+
+  const flashSave = useCallback((key, value) => {
+    setSaveState("saving");
+    const ok = saveKey(key, value);
+    setSaveState(ok ? "saved" : "error");
+    setTimeout(() => setSaveState("idle"), 1200);
+  }, []);
+
+  const handleCreatePlan = () => {
+    const newProfile = {
+      height: form.height, bodyweight: form.bodyweight, goal: form.goal,
+      oneRM: { bench: Number(form.bench) || 0, squat: Number(form.squat) || 0, deadlift: Number(form.deadlift) || 0 },
+      runPace: form.runPace,
+    };
+    const newPlan = generatePlan(form.goal, newProfile);
+    setProfile(newProfile);
+    setPlan(newPlan);
+    flashSave("profile", newProfile);
+    flashSave("plan", newPlan);
+  };
+
+  const handleReset = () => {
+    setProfile(null);
+    setPlan(null);
+    setActiveWeek(1);
+  };
+
+  const updateSession = (weekIdx, sessionId, patch) => {
+    const newPlan = plan.map((wk, i) => {
+      if (i !== weekIdx) return wk;
+      return { ...wk, sessions: wk.sessions.map((s) => (s.id === sessionId ? { ...s, ...patch } : s)) };
+    });
+    setPlan(newPlan);
+    flashSave("plan", newPlan);
+  };
+
+  const updateExercise = (weekIdx, sessionId, exId, patch) => {
+    const newPlan = plan.map((wk, i) => {
+      if (i !== weekIdx) return wk;
+      return {
+        ...wk,
+        sessions: wk.sessions.map((s) => {
+          if (s.id !== sessionId) return s;
+          return {
+            ...s,
+            exercises: s.exercises.map((e) => {
+              if (e.id !== exId) return e;
+              let finalPatch = { ...patch };
+              if (patch.name !== undefined && e.baseLift && e.basePct && RATIO_MAP[patch.name] !== undefined) {
+                const oneRM = profile.oneRM[e.baseLift];
+                finalPatch.weight = bandFor1RM(e.basePct * RATIO_MAP[patch.name], oneRM);
+              }
+              if (patch.basePct !== undefined && e.baseLift) {
+                const oneRM = profile.oneRM[e.baseLift];
+                const ratio = RATIO_MAP[e.name] ?? 1;
+                finalPatch.weight = bandFor1RM(patch.basePct * ratio, oneRM);
+              }
+              return { ...e, ...finalPatch };
+            }),
+          };
+        }),
+      };
+    });
+    setPlan(newPlan);
+    flashSave("plan", newPlan);
+  };
+
+  if (loading) {
+    return <div className="min-h-screen bg-neutral-950 text-neutral-400 flex items-center justify-center text-sm">Loading…</div>;
+  }
+
+  if (!profile || !plan) {
+    return <SetupScreen form={form} setForm={setForm} onSubmit={handleCreatePlan} />;
+  }
+
+  const goalMeta = GOALS.find((g) => g.id === profile.goal);
+  const week = plan[activeWeek - 1];
+
+  return (
+    <div className="min-h-screen bg-neutral-950 text-neutral-100 pb-16">
+      <header className="sticky top-0 z-10 bg-neutral-950/95 backdrop-blur border-b border-neutral-800 px-4 pt-4 pb-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-[10px] uppercase tracking-[0.2em] text-lime-400 font-semibold">{goalMeta.label}</div>
+            <h1 className="text-lg font-bold tracking-tight">12-Week Plan</h1>
+          </div>
+          <div className="flex items-center gap-2">
+            <SaveIndicator state={saveState} />
+            <button onClick={handleReset} className="text-xs text-neutral-500 border border-neutral-800 rounded-md px-2 py-1 active:scale-95">Reset</button>
+          </div>
+        </div>
+        <TrackRail weeks={plan} active={activeWeek} onSelect={setActiveWeek} />
+      </header>
+      <main className="px-4 pt-4 space-y-3">
+        <div className="text-xs text-neutral-500 uppercase tracking-wide">
+          Week {week.week} · <span className="text-neutral-300">{week.phase}</span>
+        </div>
+        <div className="text-[10px] text-neutral-600 italic">
+          Variation %, moderate-load %, and run progression are design heuristics, not a certified program.
+        </div>
+        {week.sessions.map((s) => (
+          <SessionCard key={s.id} session={s}
+            onUpdateSession={(patch) => updateSession(activeWeek - 1, s.id, patch)}
+            onUpdateExercise={(exId, patch) => updateExercise(activeWeek - 1, s.id, exId, patch)} />
+        ))}
+      </main>
+    </div>
+  );
+}
+
+function SaveIndicator({ state }) {
+  if (state === "idle") return null;
+  const map = { saving: { text: "Saving…", cls: "text-neutral-500" }, saved: { text: "Saved", cls: "text-lime-400" }, error: { text: "Save failed", cls: "text-red-400" } };
+  const m = map[state];
+  return <span className={`text-[10px] ${m.cls}`}>{m.text}</span>;
+}
+
+function TrackRail({ weeks, active, onSelect }) {
+  return (
+    <div className="flex gap-1 mt-3 overflow-x-auto no-scrollbar">
+      {weeks.map((w) => {
+        const isActive = w.week === active;
+        const done = w.sessions.every((s) => s.completed);
+        return (
+          <button key={w.week} onClick={() => onSelect(w.week)}
+            className={`shrink-0 w-9 h-9 rounded-md text-xs font-semibold flex items-center justify-center border transition ${isActive ? "bg-lime-400 text-neutral-950 border-lime-400" : done ? "bg-neutral-800 border-lime-700 text-lime-400" : "bg-neutral-900 border-neutral-800 text-neutral-400"}`}>
+            {w.week}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function SessionCard({ session, onUpdateSession, onUpdateExercise }) {
+  return (
+    <div className="rounded-lg border border-neutral-800 bg-neutral-900/60 p-3">
+      <div className="flex items-center justify-between mb-2">
+        <div className="flex items-center gap-2">
+          <span className={`text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded ${session.type === "gym" ? "bg-neutral-700 text-neutral-200" : "bg-lime-900/40 text-lime-400"}`}>
+            {session.type === "gym" ? "Gym" : "Run"}
+          </span>
+          <span className="font-semibold text-sm">{session.title}</span>
+        </div>
+        <label className="flex items-center gap-1 text-xs text-neutral-400">
+          <input type="checkbox" checked={session.completed} onChange={(e) => onUpdateSession({ completed: e.target.checked })} className="accent-lime-400" />
+          Done
+        </label>
+      </div>
+      {session.type === "gym" ? (
+        <div className="space-y-2">
+          {session.exercises.map((ex) => {
+            const variations = ex.group ? VARIATION_GROUPS[ex.group] : null;
+            return (
+              <div key={ex.id} className="space-y-1">
+                <div className="grid grid-cols-12 gap-1.5 items-center text-xs">
+                  {variations ? (
+                    <select value={ex.name} onChange={(e) => onUpdateExercise(ex.id, { name: e.target.value })}
+                      className="col-span-5 bg-neutral-950 border border-neutral-800 rounded px-1.5 py-1 text-neutral-100">
+                      {variations.map((v) => <option key={v} value={v}>{v}</option>)}
+                    </select>
+                  ) : (
+                    <input value={ex.name} onChange={(e) => onUpdateExercise(ex.id, { name: e.target.value })}
+                      className="col-span-5 bg-neutral-950 border border-neutral-800 rounded px-1.5 py-1 text-neutral-100" />
+                  )}
+                  <input value={ex.sets} onChange={(e) => onUpdateExercise(ex.id, { sets: e.target.value })} placeholder="sets" className="col-span-2 bg-neutral-950 border border-neutral-800 rounded px-1.5 py-1 text-neutral-100" />
+                  <input value={ex.reps} onChange={(e) => onUpdateExercise(ex.id, { reps: e.target.value })} placeholder="reps" className="col-span-2 bg-neutral-950 border border-neutral-800 rounded px-1.5 py-1 text-neutral-100" />
+                  <input value={ex.weight} onChange={(e) => onUpdateExercise(ex.id, { weight: e.target.value })} placeholder="kg" className={`${ex.baseLift ? "col-span-2" : "col-span-3"} bg-neutral-950 border border-neutral-800 rounded px-1.5 py-1 text-neutral-100`} />
+                  {ex.baseLift && (
+                    <div className="col-span-1 flex items-center gap-0.5">
+                      <input type="number" value={Math.round(ex.basePct * 100)}
+                        onChange={(e) => { const pct = Number(e.target.value); if (!isNaN(pct)) onUpdateExercise(ex.id, { basePct: pct / 100 }); }}
+                        className="w-full bg-neutral-950 border border-neutral-800 rounded px-1 py-1 text-neutral-100 text-center" />
+                      <span className="text-neutral-600">%</span>
+                    </div>
+                  )}
+                </div>
+                {ex.baseLift && <div className="text-[10px] text-neutral-600 pl-0.5">{Math.round(ex.basePct * 100)}% of {ex.baseLift} 1RM × variation ratio — edit the % any day, or edit kg directly to override</div>}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="space-y-1.5 text-xs">
+          <input value={session.structure} onChange={(e) => onUpdateSession({ structure: e.target.value })} className="w-full bg-neutral-950 border border-neutral-800 rounded px-1.5 py-1 text-neutral-100" />
+          <div className="grid grid-cols-2 gap-1.5">
+            <input value={session.targetTime} onChange={(e) => onUpdateSession({ targetTime: e.target.value })} placeholder="target time (mm:ss)" className="bg-neutral-950 border border-neutral-800 rounded px-1.5 py-1 text-neutral-100" />
+            <input value={session.actualTime} onChange={(e) => onUpdateSession({ actualTime: e.target.value })} placeholder="actual time (mm:ss)" className="bg-neutral-950 border border-neutral-800 rounded px-1.5 py-1 text-neutral-100" />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SetupScreen({ form, setForm, onSubmit }) {
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const goal = form.goal;
+  return (
+    <div className="min-h-screen bg-neutral-950 text-neutral-100 px-5 py-8">
+      <div className="text-[10px] uppercase tracking-[0.3em] text-lime-400 font-semibold mb-1">Hybrid Training</div>
+      <h1 className="text-2xl font-bold tracking-tight mb-1">Set up your plan</h1>
+      <p className="text-neutral-500 text-sm mb-6">Pick a goal, enter your numbers. Runs are zone 2 biased given detraining.</p>
+      <div className="space-y-4">
+        <div>
+          <div className="text-xs uppercase tracking-wide text-neutral-500 mb-2">Goal</div>
+          <div className="grid grid-cols-1 gap-2">
+            {GOALS.map((g) => (
+              <button key={g.id} onClick={() => setForm((f) => ({ ...f, goal: g.id }))}
+                className={`text-left rounded-lg border px-3 py-2.5 transition ${goal === g.id ? "border-lime-400 bg-lime-400/10" : "border-neutral-800 bg-neutral-900/60"}`}>
+                <div className={`font-semibold text-sm ${goal === g.id ? "text-lime-400" : "text-neutral-100"}`}>{g.label}</div>
+                <div className="text-xs text-neutral-500">{g.desc}</div>
+              </button>
+            ))}
+          </div>
+        </div>
+        <div>
+          <div className="text-xs uppercase tracking-wide text-neutral-500 mb-2">Your numbers</div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Height (cm)" value={form.height} onChange={set("height")} />
+            <Field label="Bodyweight (kg)" value={form.bodyweight} onChange={set("bodyweight")} />
+            <Field label="Current easy pace (mm:ss / km, zone 2-3)" value={form.runPace} onChange={set("runPace")} full />
+          </div>
+          <div className="mt-2">
+            <div className="text-[10px] text-neutral-500 mb-1">1RM (optional — enables auto weight on Squat/Bench/Deadlift-based exercises in any plan)</div>
+            <div className="grid grid-cols-3 gap-2">
+              <Field label="Bench 1RM (kg)" value={form.bench} onChange={set("bench")} />
+              <Field label="Squat 1RM (kg)" value={form.squat} onChange={set("squat")} />
+              <Field label="Deadlift 1RM (kg)" value={form.deadlift} onChange={set("deadlift")} />
+            </div>
+          </div>
+        </div>
+        <button onClick={onSubmit} className="w-full bg-lime-400 text-neutral-950 font-semibold rounded-lg py-3 mt-2 active:scale-[0.98] transition">
+          Generate plan
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Field({ label, value, onChange, full }) {
+  return (
+    <label className={`block ${full ? "col-span-2" : ""}`}>
+      <div className="text-[10px] text-neutral-500 mb-1">{label}</div>
+      <input value={value} onChange={onChange} className="w-full bg-neutral-900 border border-neutral-800 rounded-md px-2 py-2 text-sm text-neutral-100" />
+    </label>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
